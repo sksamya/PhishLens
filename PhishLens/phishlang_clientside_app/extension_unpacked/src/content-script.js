@@ -31,6 +31,7 @@
 		EVALUATION_TIMEOUT_MS: 2500,       // Max time to wait for background risk evaluation before fallback
 		MAX_INTERACTION_HISTORY: 20,       // Rolling interaction buffer limit
 		MAX_SIGNALS_PER_PAGE: 100,         // Prevent unbounded memory growth
+		MAX_LINK_DESTINATIONS_PER_PAGE: 100, // Bound automatic destination checks while covering pages with many links
 		UI_IGNORE_SELECTORS: [             // Extension's own UI elements to ignore
 			'#freephishing-warning-page',
 			'#phishlens-global-phishing-banner',
@@ -138,6 +139,8 @@
 	const trackedForms = new WeakMap();     // Tracks initial action, method, and field count of forms
 	const reportedSignalHashes = new Set(); // Prevent duplicate identical signal spam
 	let totalSignalsSent = 0;
+	const scannedLinkDestinations = new Set();
+	const reportedLinkWarnings = new Set();
 
 	// Submit control tracking
 	let lastClickedSubmitButton = null;
@@ -1074,7 +1077,7 @@
 						reportedSignalHashes.add(dedupKey);
 						emitBehavioralSignal({
 							type: 'DYNAMIC_IFRAME_INJECTED',
-							severity: 'high',
+							severity: 'medium',
 							details: { iframeOrigin, isCrossOrigin: true }
 						});
 					}
@@ -1213,11 +1216,95 @@
 				inspectAttributeMutation(mutation);
 			}
 		}
+		scanLinkDestinations(mutations);
 
 		// Phase 4: re-scan for new overlays/images after significant DOM updates
 		if (_p4_rescanOnMutation) {
 			_p4_rescanOnMutation();
 		}
+	}
+
+	/** Check link destinations once each. This requests a reputation scan only;
+	 * it never opens the link or scans links found on the destination page.
+	 */
+	function scanLinkDestinations(mutations = []) {
+		const candidates = new Set();
+		if (mutations.length === 0) {
+			document.querySelectorAll('a[href]').forEach(a => candidates.add(a));
+		} else {
+			for (const mutation of mutations) {
+				if (mutation.type === 'attributes' && mutation.target instanceof HTMLAnchorElement) {
+					candidates.add(mutation.target);
+				}
+				for (const node of mutation.addedNodes || []) {
+					if (!(node instanceof Element) || isExtensionUI(node)) continue;
+					if (node.matches('a[href]')) candidates.add(node);
+					node.querySelectorAll?.('a[href]').forEach(a => candidates.add(a));
+				}
+			}
+		}
+
+		for (const anchor of candidates) {
+			if (scannedLinkDestinations.size >= CONFIG.MAX_LINK_DESTINATIONS_PER_PAGE) break;
+			try {
+				const destination = new URL(anchor.getAttribute('href'), window.location.href);
+				if (!['http:', 'https:'].includes(destination.protocol)) continue;
+				const key = destination.href;
+				if (scannedLinkDestinations.has(key)) continue;
+				scannedLinkDestinations.add(key);
+				chrome.runtime.sendMessage({ action: 'scanLinkDestination', url: key }, result => {
+					if (chrome.runtime.lastError || !result) return;
+					if (result.verdict === 'phishing' || result.verdict === 'suspicious') {
+						showLinkDestinationWarning(result);
+					}
+				});
+			} catch { /* Ignore malformed or unsupported link targets. */ }
+		}
+	}
+
+	/** Show a page-level warning when an embedded link has a risky destination.
+	 * The verdict belongs to the destination, not to the page currently open.
+	 */
+	function showLinkDestinationWarning(result) {
+		const destinationUrl = result.url || 'Destination could not be displayed';
+		const warningKey = `${result.verdict}:${destinationUrl}`;
+		if (reportedLinkWarnings.has(warningKey)) return;
+		reportedLinkWarnings.add(warningKey);
+
+		let banner = document.getElementById('phishlens-link-warning-banner');
+		if (!banner) {
+			banner = document.createElement('aside');
+			banner.id = 'phishlens-link-warning-banner';
+			banner.setAttribute('data-phishlens-ui', 'link-warning');
+			banner.setAttribute('role', 'alert');
+			banner.setAttribute('aria-live', 'assertive');
+			banner.style.cssText = 'position:fixed;top:0;left:0;width:100%;z-index:2147483647;box-sizing:border-box;display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:12px 20px;background:#7f1d1d;color:#fff;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;box-shadow:0 4px 15px rgba(0,0,0,.4)';
+			const content = document.createElement('div');
+			content.style.cssText = 'min-width:0;flex:1';
+			const heading = document.createElement('strong');
+			heading.textContent = 'PhishLens found risky links on this page';
+			const list = document.createElement('ul');
+			list.setAttribute('data-phishlens-link-warning-list', '');
+			list.style.cssText = 'margin:6px 0 0;padding-left:22px;max-height:30vh;overflow:auto';
+			content.append(heading, list);
+			const dismiss = document.createElement('button');
+			dismiss.type = 'button';
+			dismiss.textContent = 'Dismiss';
+			dismiss.setAttribute('aria-label', 'Dismiss link destination warnings');
+			dismiss.style.cssText = 'flex-shrink:0;background:#fff;color:#7f1d1d;border:0;border-radius:4px;padding:6px 12px;font-weight:600;cursor:pointer';
+			dismiss.addEventListener('click', () => banner.remove());
+			banner.append(content, dismiss);
+			(document.body || document.documentElement).prepend(banner);
+		}
+
+		const row = document.createElement('li');
+		const label = document.createElement('strong');
+		label.textContent = result.verdict === 'phishing' ? 'Phishing link: ' : 'Suspicious link: ';
+		const destination = document.createElement('code');
+		destination.textContent = destinationUrl;
+		destination.style.cssText = 'overflow-wrap:anywhere';
+		row.append(label, destination);
+		banner.querySelector('[data-phishlens-link-warning-list]')?.append(row);
 	}
 
 	function queueMutations(mutations) {
@@ -1250,8 +1337,9 @@
 			childList: true,
 			subtree: true,
 			attributes: true,
-			attributeFilter: ['action', 'method', 'style', 'class', 'hidden', 'type']
+			attributeFilter: ['action', 'method', 'style', 'class', 'hidden', 'type', 'href']
 		});
+		scanLinkDestinations();
 	}
 
 	if (document.readyState === 'loading') {
@@ -1339,10 +1427,17 @@
 				const s = window.getComputedStyle(ov);
 				const opacity = parseFloat(s.opacity);
 				const pointerEvents = s.pointerEvents;
-				if (pointerEvents === 'none' && opacity >= 0.15) continue;
+				// Ignore ordinary opaque floating UI. Only flag a nearly invisible
+				// element when it can receive input and wins a hit test on the control.
+				if (opacity >= 0.15 || pointerEvents === 'none') continue;
+				const hit = document.elementFromPoint(
+					tr.left + tr.width / 2,
+					tr.top + tr.height / 2
+				);
+				if (!hit || (hit !== ov && !ov.contains(hit))) continue;
 				_emitVisualSignal({
 					type: 'CLICKJACKING_OVERLAY_DETECTED',
-					severity: opacity < 0.15 ? 'high' : 'medium',
+					severity: 'high',
 					details: {
 						targetTag: target.tagName.toLowerCase(),
 						targetId: target.id || null,
@@ -1548,34 +1643,69 @@
 
 	// Phase 5: Client-side Interstitial & Bot Challenge Detector
 	function _checkClientInterstitial() {
-		const title = (document.title || '').toLowerCase();
-		const bodyText = (document.body ? document.body.innerText || '' : '').toLowerCase().slice(0, 3000);
+		// Never flag known first-party trusted domains as unverified from client heuristics
+		if (Object.prototype.hasOwnProperty.call(TRUSTED_ORG_DOMAINS, pageRegDomain)) {
+			return;
+		}
 
-		const botKeywords = [
+		const title = (document.title || '').toLowerCase();
+		const rawBodyText = (document.body ? document.body.innerText || '' : '').toLowerCase();
+		const bodyText = rawBodyText.slice(0, 3000);
+		// Strip passive reCAPTCHA disclosures so normal login/signup pages aren't flagged
+		const bodyWithoutPassiveRecaptcha = bodyText
+			.replace(/(?:this\s+(?:site|page)\s+is\s+)?protected\s+by\s+(?:google\s+)?recaptcha(?:\s+to\s+ensure\s+you['’]re\s+not\s+a\s+bot)?/g, ' ')
+			.replace(/recaptcha\s*(?:privacy|terms|-)/g, ' ');
+
+		const strongInterstitialKeywords = [
 			'just a moment...',
 			'attention required! | cloudflare',
-			'security check',
 			'verify you are human',
 			'ddos-guard',
 			'hcaptcha challenge',
-			'recaptcha',
+			'recaptcha challenge',
 			'checking your browser before accessing',
+			'please complete the security check to access',
 			'cf-browser-verification'
 		];
 
-		const matched = botKeywords.find(kw => title.includes(kw) || bodyText.includes(kw));
-		if (matched) {
-			showUnverifiedPageBanner();
-			emitBehavioralSignal({
-				type: 'INTERSTITIAL_CAPTCHA_DETECTED',
-				severity: 'medium',
-				confidence: 0.95,
-				details: {
-					matchedKeyword: matched,
-					title: document.title,
-					reason: "We couldn't verify the destination page because access is blocked by a security check. Treat this destination as unverified and proceed cautiously."
-				}
+		const titleOrSparseKeywords = [
+			'security check',
+			'recaptcha'
+		];
+
+		let matched = strongInterstitialKeywords.find(kw => title.includes(kw) || bodyWithoutPassiveRecaptcha.includes(kw));
+		if (!matched) {
+			const isSparsePage = rawBodyText.trim().length < 1500;
+			matched = titleOrSparseKeywords.find(kw =>
+				title.includes(kw) || (isSparsePage && bodyWithoutPassiveRecaptcha.includes(kw))
+			);
+		}
+		if (!matched) return;
+
+		try {
+			chrome.runtime.sendMessage({
+				action: 'getCheckResult',
+				domain: window.location.hostname,
+				fullUrl: window.location.href
+			}, (resp) => {
+				if (chrome.runtime.lastError) return;
+				if (resp && resp.isWhitelisted) return;
+				if (isPageFlaggedAsPhishing) return;
+
+				showUnverifiedPageBanner();
+				emitBehavioralSignal({
+					type: 'INTERSTITIAL_CAPTCHA_DETECTED',
+					severity: 'medium',
+					confidence: 0.95,
+					details: {
+						matchedKeyword: matched,
+						title: document.title,
+						reason: "We couldn't verify the destination page because access is blocked by a security check. Treat this destination as unverified and proceed cautiously."
+					}
+				});
 			});
+		} catch {
+			// Ignore if extension context is unavailable
 		}
 	}
 

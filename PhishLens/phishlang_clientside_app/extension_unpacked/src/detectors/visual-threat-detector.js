@@ -155,15 +155,21 @@ function detectClickjackingOverlays(emitFn) {
 			const pointerEvents = style.pointerEvents;
 			const zIndex = parseInt(style.zIndex, 10);
 
-			// Transparent or near-transparent overlapping element is a strong clickjacking signal
+			// Ignore ordinary opaque floating UI. Only flag a nearly invisible
+			// element when it can receive input and wins a hit test on the control.
 			const isLowOpacity = opacity < 0.15;
 			const isPointerActive = pointerEvents !== 'none';
+			if (!isPointerActive || !isLowOpacity) continue;
 
-			if (!isPointerActive && !isLowOpacity) continue; // Purely decorative & non-interactive
+			const hit = document.elementFromPoint(
+				targetRect.left + targetRect.width / 2,
+				targetRect.top + targetRect.height / 2
+			);
+			if (!hit || (hit !== overlay && !overlay.contains(hit))) continue;
 
 			emitVisualSignal({
 				type: 'CLICKJACKING_OVERLAY_DETECTED',
-				severity: isLowOpacity ? 'high' : 'medium',
+				severity: 'high',
 				details: {
 					targetTag: target.tagName.toLowerCase(),
 					targetId: target.id || null,

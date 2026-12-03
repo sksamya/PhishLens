@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 from pathlib import Path
 from flask import Flask, request, jsonify
@@ -35,23 +36,31 @@ tokenizer = MobileBertTokenizer.from_pretrained(str(model_dir))
 print("Model loaded successfully!")
 
 # Bot challenge and interstitial signature patterns
-BOT_CHALLENGE_KEYWORDS = [
+PASSIVE_RECAPTCHA_PATTERN = re.compile(
+    r"(?:this\s+(?:site|page)\s+is\s+)?protected\s+by\s+(?:google\s+)?recaptcha"
+    r"(?:\s+to\s+ensure\s+you(?:'|’|&#39;)re\s+not\s+a\s+bot)?"
+    r"|recaptcha\s*(?:privacy|terms|-)",
+    re.IGNORECASE,
+)
+
+STRONG_INTERSTITIAL_KEYWORDS = (
     'just a moment...',
     'attention required! | cloudflare',
-    'security check',
     'verify you are human',
     'ddos-guard',
     'hcaptcha challenge',
-    'recaptcha',
+    'recaptcha challenge',
     'bot verification',
-    'access denied',
     'checking your browser before accessing',
     'please complete the security check to access',
-    'cf-browser-verification',
+)
+
+TITLE_OR_SPARSE_INTERSTITIAL_KEYWORDS = (
+    'security check',
+    'access denied',
+    'recaptcha',
     'ray id:',
-    'challenges.cloudflare.com',
-    'turnstile.render'
-]
+)
 
 # Function to fetch HTML content from a URL
 def fetch_html(url):
@@ -79,15 +88,35 @@ def fetch_html(url):
 def check_interstitial_or_captcha(html_text, status_code=200):
     if status_code in (401, 403):
         return True, f"HTTP {status_code} Access Denied state"
-    
+
     if not html_text:
         return False, None
-        
-    lower = html_text.lower()
-    for kw in BOT_CHALLENGE_KEYWORDS:
-        if kw in lower:
+
+    lower_html = html_text.lower()
+    soup = BeautifulSoup(html_text, 'html.parser')
+    title_text = soup.title.get_text(" ", strip=True).lower() if soup.title else ""
+    for tag in soup(['script', 'style', 'noscript']):
+        tag.decompose()
+    visible_text = " ".join(soup.get_text(" ", strip=True).split()).lower()
+    visible_no_passive = PASSIVE_RECAPTCHA_PATTERN.sub(" ", visible_text)
+
+    for kw in STRONG_INTERSTITIAL_KEYWORDS:
+        if kw in title_text or kw in visible_no_passive:
             return True, f"Security challenge detected ({kw})"
-            
+
+    if 'cf-browser-verification' in lower_html:
+        return True, "Security challenge detected (cf-browser-verification)"
+
+    is_sparse_page = len(visible_text) < 1500
+    for kw in TITLE_OR_SPARSE_INTERSTITIAL_KEYWORDS:
+        if kw in title_text or (is_sparse_page and kw in visible_no_passive):
+            return True, f"Security challenge detected ({kw})"
+
+    if is_sparse_page:
+        for kw in ('challenges.cloudflare.com', 'turnstile.render'):
+            if kw in lower_html:
+                return True, f"Security challenge detected ({kw})"
+
     return False, None
 
 # Functions for parsing the HTML content
@@ -147,9 +176,16 @@ def predict_phishing(html_content):
     with torch.no_grad():
         outputs = model(**inputs)
         logits = outputs.logits
-        predicted_class = torch.argmax(logits, dim=-1)
+        probabilities = torch.softmax(logits, dim=-1)[0]
+        confidence, predicted_class = torch.max(probabilities, dim=-1)
 
-    return predicted_class.item()
+    predicted_class_id = predicted_class.item()
+    if (predicted_class_id == 0 and confidence.item() > 0.70) or (predicted_class_id == 1 and confidence.item() < 0.50):
+        result = "suspicious"
+    else:
+        result = {0: "safe", 1: "phishing"}[predicted_class_id]
+
+    return result, predicted_class_id
 
 # Health checks and status endpoints
 @app.route('/', methods=['GET'])
@@ -193,10 +229,7 @@ def check_url():
         }), 200
 
     if raw_html:
-        prediction = predict_phishing(raw_html)
-        # 0 = safe/benign, 1 = phishing
-        label_map = {0: 'safe', 1: 'phishing'}
-        result = label_map.get(prediction, 'safe')
+        result, prediction = predict_phishing(raw_html)
         return jsonify({
             'result': result,
             'prediction': prediction,

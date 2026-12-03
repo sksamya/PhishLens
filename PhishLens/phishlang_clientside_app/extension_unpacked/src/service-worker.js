@@ -44,14 +44,35 @@ import {
 
 /** @type {Record<string,string>} */
 const urlCheckResults = {};
+// Destination checks are deduplicated across the service worker session.
+const linkDestinationChecks = new Map();
 /** @type {Map<string,boolean>} */
-const whitelistMap = new Map();
+const whitelistMap = new Map(whitelist.map((domain) => [domain, true]));
 /** @type {Record<number, Array<object>>} */
 const tabBehavioralSignals = {};
 /** @type {Record<number, string>} */
 const tabStatusOverrides = {};
 /** @type {Record<number, { chain: Array<string>, startTime: number, lastCommittedUrl: string }>} */
 const navigationChains = {};
+
+// Brand domains are trusted at the registrable-domain boundary so normal
+// hosts such as www.amazon.com aren't sent through generic phishing heuristics.
+const TRUSTED_BRAND_DOMAINS = new Set([
+	'amazon.com', 'amazon.in', 'amazon.co.in', 'amazon.co.uk', 'amazon.ca', 'amazon.de', 'amazon.co.jp',
+	'amazon.com.au', 'amazon.fr', 'amazon.it', 'amazon.es', 'amazon.nl', 'amazon.sg',
+	'netflix.com', 'spotify.com'
+]);
+
+function isWhitelistedHostname(hostname) {
+	const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+	if (!host) return false;
+	if (TRUSTED_BRAND_DOMAINS.has(host) || [...TRUSTED_BRAND_DOMAINS].some(d => host.endsWith(`.${d}`))) return true;
+	const parts = host.split('.');
+	for (let i = 0; i < parts.length; i++) {
+		if (whitelistMap.has(parts.slice(i).join('.'))) return true;
+	}
+	return false;
+}
 
 class PhishResult {
 	/**
@@ -352,7 +373,7 @@ chrome.webRequest.onBeforeRequest.addListener(
 
 		// Skip entirely if the initiator domain is in the global whitelist —
 		// we already trust this site, so cross-origin API calls are expected.
-		if (whitelistMap.has(initiatorHostname)) return;
+		if (isWhitelistedHostname(initiatorHostname)) return;
 
 		const initiatorRegDomain = getRegistrableDomain(initiatorHostname);
 
@@ -428,7 +449,13 @@ chrome.webRequest.onCompleted.addListener(
 			return;
 		}
 
-		if (whitelistMap.has(domain) || Object.hasOwn(urlCheckResults, domain)) {
+		if (isWhitelistedHostname(domain)) {
+			urlCheckResults[domain] = 'safe';
+			if (tabId > 0) setTabStatusOverride(tabId, 'safe');
+			return;
+		}
+
+		if (Object.hasOwn(urlCheckResults, domain)) {
 			await logGroupEventAsync(`event-oncompleted-visited-whitelisted-domain:${domain}`, async () => {
 				console.log(url);
 			});
@@ -512,30 +539,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 				const tabId = Number.isInteger(message.tabId)
 					? message.tabId
 					: (sender.tab && Number.isInteger(sender.tab.id) ? sender.tab.id : null);
+				const isWhitelisted = message.domain ? isWhitelistedHostname(message.domain) : false;
 				if (tabId !== null && tabStatusOverrides[tabId]) {
-					sendResponse({ phish: tabStatusOverrides[tabId] });
+					sendResponse({ phish: tabStatusOverrides[tabId], isWhitelisted });
 					break;
 				}
 				if (tabId !== null) {
 					chrome.storage.session.get(`phishlensTabStatus_${tabId}`, (stored) => {
 						const tabOverride = stored[`phishlensTabStatus_${tabId}`];
 						if (tabOverride) {
-							sendResponse({ phish: tabOverride });
+							sendResponse({ phish: tabOverride, isWhitelisted });
 							return;
 						}
-						let result = urlCheckResults[message.domain];
+						let result = isWhitelisted ? 'safe' : urlCheckResults[message.domain];
 						if (!result && message.fullUrl) {
 							try {
 								result = runHeuristicCheck(new URL(message.fullUrl)).verdict;
 								urlCheckResults[message.domain] = result;
 							} catch (e) {}
 						}
-						sendResponse({ phish: result });
+						sendResponse({ phish: result, isWhitelisted });
 					});
 					return true;
 				}
 
-				let result = urlCheckResults[message.domain];
+				let result = isWhitelisted ? 'safe' : urlCheckResults[message.domain];
 				if (!result && message.fullUrl) {
 					try {
 						const heuristic = runHeuristicCheck(new URL(message.fullUrl));
@@ -547,9 +575,51 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 				}
 				sendResponse({
 					phish: result,
+					isWhitelisted,
 				});
 			}
 			break;
+
+		case 'scanLinkDestination':
+			{
+				// Only accept requests from an actual page content script.
+				if (!sender.tab || typeof message.url !== 'string' || message.url.length > 4096) {
+					sendResponse({ verdict: 'unverified' });
+					break;
+				}
+				let destination;
+				try {
+					destination = new URL(message.url);
+					if (!['http:', 'https:'].includes(destination.protocol) || destination.username || destination.password) throw new Error('Unsupported URL');
+					const host = destination.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+					const privateIPv4 = /^(?:0|10|127|169\.254|192\.168|172\.(?:1[6-9]|2\d|3[01]))\./.test(host);
+					if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || privateIPv4 || host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) throw new Error('Local destination');
+				} catch {
+					sendResponse({ verdict: 'unverified' });
+					break;
+				}
+
+				const key = destination.href;
+				let check = linkDestinationChecks.get(key);
+				if (!check) {
+					check = (async () => {
+						if (isWhitelistedHostname(destination.hostname)) return { verdict: 'safe', url: sanitizeAndRedactUrl(key) };
+						try {
+							const response = await getFreePhishCheckUrl(destination);
+							if (!response.ok) throw new Error(`Scan service returned ${response.status}`);
+							const data = await response.json();
+							const verdict = ['safe', 'suspicious', 'phishing', 'unverified'].includes(data.result)
+								? data.result : 'unverified';
+							return { verdict, url: sanitizeAndRedactUrl(key) };
+						} catch {
+							return { verdict: runHeuristicCheck(destination).verdict, url: sanitizeAndRedactUrl(key), source: 'heuristic' };
+						}
+					})();
+					linkDestinationChecks.set(key, check);
+				}
+				check.then(sendResponse);
+				return true;
+			}
 
 		case 'markSafe':
 			{
@@ -582,6 +652,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 		case 'behavioralThreatSignal':
 			{
 				const tabId = sender.tab ? sender.tab.id : (message.tabId || null);
+				const isExplicitTestScenario = message.payload?.details?.source === 'x-phishlens-scenario meta tag';
+				let signalDomain = '';
+				if (message.payload && message.payload.url) {
+					try {
+						signalDomain = new URL(message.payload.url).hostname;
+					} catch {}
+				}
+				const isWhitelisted = signalDomain ? isWhitelistedHostname(signalDomain) : false;
+
+				// Whitelisted/trusted domains must not be overridden to unverified by INTERSTITIAL_CAPTCHA_DETECTED
+				if (message.payload?.type === 'INTERSTITIAL_CAPTCHA_DETECTED' && isWhitelisted && !isExplicitTestScenario) {
+					sendResponse({ status: 'ignored-whitelisted' });
+					break;
+				}
+
 				if (tabId) {
 					recordBehavioralSignalForTab(tabId, message.payload);
 				}
@@ -594,33 +679,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 				//   - A single high-severity signal does NOT automatically mark the page suspicious.
 				//   - Multiple independent signals are required to cross the threshold.
 				//   - Legitimate-destination signals are discounted to 0 by the engine.
-				if (message.payload && message.payload.url) {
-					try {
-						const domain = new URL(message.payload.url).hostname;
-						if (domain) {
-							const allSignals = tabId && tabBehavioralSignals[tabId]
-								? tabBehavioralSignals[tabId]
-								: [];
-							const currentStatus = (tabId && tabStatusOverrides[tabId]) || urlCheckResults[domain] || null;
-							const aiVerdict = currentStatus === 'phishing' ? 'phishing'
-								: currentStatus === 'suspicious' ? 'suspicious'
-								: currentStatus === 'unverified' ? 'unverified'
-								: null;
+				if (signalDomain) {
+					const allSignals = tabId && tabBehavioralSignals[tabId]
+						? tabBehavioralSignals[tabId]
+						: [];
+					const currentStatus = (tabId && tabStatusOverrides[tabId]) || urlCheckResults[signalDomain] || null;
+					const aiVerdict = currentStatus === 'phishing' ? 'phishing'
+						: currentStatus === 'suspicious' ? 'suspicious'
+						: currentStatus === 'unverified' ? 'unverified'
+						: null;
 
-							const newStatus = derivePageStatusFromSignals(allSignals, currentStatus, aiVerdict);
-							if (newStatus) {
-								if (tabId) setTabStatusOverride(tabId, newStatus);
-								else urlCheckResults[domain] = newStatus;
-								console.log(`[PhishLens Risk Engine] ${domain} (tab ${tabId ?? 'unknown'}) → ${newStatus} (from ${allSignals.length} signals)`);
+					const newStatus = derivePageStatusFromSignals(allSignals, currentStatus, aiVerdict, {
+						isWhitelisted: isWhitelisted && !isExplicitTestScenario
+					});
+					if (newStatus) {
+						if (tabId) setTabStatusOverride(tabId, newStatus);
+						else urlCheckResults[signalDomain] = newStatus;
+						console.log(`[PhishLens Risk Engine] ${signalDomain} (tab ${tabId ?? 'unknown'}) → ${newStatus} (from ${allSignals.length} signals)`);
 
-								// If newly flagged as phishing, notify the tab immediately to lock all forms
-								if (newStatus === 'phishing' && tabId) {
-									chrome.tabs.sendMessage(tabId, { action: 'lockAllFormsDueToPhishing' }).catch(() => {});
-								}
-							}
+						// If newly flagged as phishing, notify the tab immediately to lock all forms
+						if (newStatus === 'phishing' && tabId) {
+							chrome.tabs.sendMessage(tabId, { action: 'lockAllFormsDueToPhishing' }).catch(() => {});
 						}
-					} catch (e) {
-						// Ignore invalid URLs
 					}
 				}
 
@@ -679,6 +759,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 						isKnownIdP:          !!isKnownIdP,
 						destinationOrigin:   destinationOrigin || null,
 						pageStatus,
+						isWhitelisted:       isWhitelistedHostname(pageDomain),
 					});
 
 					guardResponse = toSubmissionGuardResponse(riskResult, destinationOrigin);
@@ -745,24 +826,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 					});
 				}
 
-				// Asynchronously check the QR URL via the backend AI model (fire-and-forget)
+				// Check the decoded QR URL via backend AI model with heuristic fallback
 				(async () => {
+					let verdict = 'safe';
 					try {
-						const resp = await fetch(
-							`http://localhost:5000/predict?url=${encodeURIComponent(sanitizedUrl)}`,
-							{ method: 'GET', signal: AbortSignal.timeout(5000) }
-						);
-						if (resp.ok) {
-							const result = await resp.json();
-							if (result && result.phishing === true) {
-								urlCheckResults[qrDomain] = 'phishing';
-								if (pageDomain) urlCheckResults[pageDomain] = 'suspicious';
-								blockDomainWithDNR(qrDomain);
-								console.warn('[PhishLens] QR code points to phishing domain:', qrDomain);
+						const qrUrlObj = new URL(sanitizedUrl);
+						if (isWhitelistedHostname(qrUrlObj.hostname)) {
+							verdict = 'safe';
+						} else {
+							try {
+								const resp = await getFreePhishCheckUrl(qrUrlObj);
+								if (!resp.ok) throw new Error(`Scan service returned ${resp.status}`);
+								const result = await resp.json();
+								verdict = ['safe', 'suspicious', 'phishing', 'unverified'].includes(result.result)
+									? result.result : 'unverified';
+							} catch {
+								verdict = runHeuristicCheck(qrUrlObj).verdict;
 							}
 						}
 					} catch (e) {
-						console.debug('[PhishLens] QR URL backend check skipped:', e.message);
+						console.debug('[PhishLens] QR URL check skipped:', e.message);
+						return;
+					}
+
+					if (verdict === 'phishing' || verdict === 'suspicious') {
+						urlCheckResults[qrDomain] = verdict;
+						if (verdict === 'phishing') {
+							blockDomainWithDNR(qrDomain);
+						}
+						if (qrTabId) {
+							recordBehavioralSignalForTab(qrTabId, {
+								type: 'QR_CODE_PHISHING_CONFIRMED',
+								severity: verdict === 'phishing' ? 'high' : 'medium',
+								confidence: verdict === 'phishing' ? 1.0 : 0.75,
+								details: {
+									qrDomain,
+									sanitizedQrUrl: sanitizedUrl,
+									qrVerdict: verdict
+								}
+							});
+							const allSignals = tabBehavioralSignals[qrTabId] || [];
+							const currentStatus = tabStatusOverrides[qrTabId] || (pageDomain ? urlCheckResults[pageDomain] : null) || null;
+							const newStatus = derivePageStatusFromSignals(allSignals, currentStatus, null, {
+								isWhitelisted: pageDomain ? isWhitelistedHostname(pageDomain) : false
+							});
+							if (newStatus) {
+								setTabStatusOverride(qrTabId, newStatus);
+							}
+						}
+						console.warn('[PhishLens] QR code points to risky destination:', qrDomain, verdict);
 					}
 				})();
 
@@ -796,7 +908,7 @@ function runHeuristicCheck(url) {
 	let score = 0;
 
 	// Check if in known global whitelist
-	if (whitelistMap.has(domain)) {
+	if (isWhitelistedHostname(domain)) {
 		return { verdict: 'safe', score: 0, reasons: ['Whitelisted domain'] };
 	}
 

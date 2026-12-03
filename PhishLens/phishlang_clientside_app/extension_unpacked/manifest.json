@@ -28,6 +28,7 @@
         "https://*/*"
       ],
       "js": [
+        "src/lib/jsQR-master/dist/jsQR.js",
         "src/lib/jsqr.min.js",
         "src/content-script.js"
       ],

@@ -312,14 +312,22 @@ document.addEventListener('DOMContentLoaded', async function () {
 				'CLICK_TARGET_MISMATCH': 'Visual click target differs from actual DOM recipient',
 				'IMAGE_BRAND_IMPERSONATION': 'Recognizable brand login prompt rendered as static image',
 				'IMAGE_CREDENTIAL_PROMPT_DETECTED': 'Credential prompt presented inside an image',
-				'QR_CODE_PHISHING_CONFIRMED': 'Scanned QR code leads to a confirmed phishing destination',
+				'QR_CODE_PHISHING_CONFIRMED': 'You arrived via a QR code scan, and its destination was confirmed as phishing',
 				'QR_CODE_UNVERIFIED': 'Unverified QR destination (could not decode safely)',
 				'INTERSTITIAL_CAPTCHA_DETECTED': 'Page access blocked by security check/bot challenge',
 				'OUT_OF_BAND_CROSS_ORIGIN_REQUEST': 'Out-of-band request to external domain after credential interaction',
-				'SUSPICIOUS_MULTI_HOP_REDIRECT_CHAIN': 'Multi-hop cross-domain redirect chain detected'
+				'SUSPICIOUS_MULTI_HOP_REDIRECT_CHAIN': 'You arrived via a multi-hop redirect chain across different domains'
 			};
 
-			bRes.signals.slice(-5).forEach((sig) => {
+			// A detector can report the same condition for several targets or
+			// overlays on one page. Show each signal type once in the popup.
+			const visibleSignals = new Map();
+			bRes.signals.forEach((sig) => {
+				const key = `${sig.type}:${sig.severity || ''}`;
+				visibleSignals.set(key, sig);
+			});
+
+			Array.from(visibleSignals.values()).slice(-5).forEach((sig) => {
 				const item = document.createElement('div');
 				item.className = 'text-[11px] text-zinc-300';
 				const severity = sig.severity ? ` [${sig.severity}]` : '';

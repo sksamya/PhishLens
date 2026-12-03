@@ -277,7 +277,8 @@ export function computeUnifiedRiskScore(rawSignals = [], context = {}) {
 		destinationOrigin = null,
 		pageStatus = null,
 		isInterstitialBlocked = false,
-		interstitialReason = ''
+		interstitialReason = '',
+		isWhitelisted = false
 	} = context;
 
 	// Check if this evaluation is blocked by a bot challenge / CAPTCHA / 403
@@ -329,6 +330,10 @@ export function computeUnifiedRiskScore(rawSignals = [], context = {}) {
 
 		// Check for interstitial signal embedded in signals
 		if (sig.type === 'INTERSTITIAL_CAPTCHA_DETECTED' || sig.type === 'ACCESS_DENIED_STATE') {
+			if (isWhitelisted && sig.type === 'INTERSTITIAL_CAPTCHA_DETECTED' && sig.details?.source !== 'x-phishlens-scenario meta tag') {
+				sig.state = 'SUPPRESSED';
+				continue;
+			}
 			return {
 				score: 0,
 				level: 'UNVERIFIED',
@@ -450,12 +455,13 @@ export function computeRiskScore(signals, context) {
 	};
 }
 
-export function derivePageStatusFromSignals(allSignalsForTab, currentPageStatus, aiVerdict = null) {
+export function derivePageStatusFromSignals(allSignalsForTab, currentPageStatus, aiVerdict = null, options = {}) {
 	if (currentPageStatus === 'phishing') return null;
 
 	const res = computeUnifiedRiskScore(allSignalsForTab, {
 		aiVerdict,
-		pageStatus: currentPageStatus
+		pageStatus: currentPageStatus,
+		isWhitelisted: Boolean(options && options.isWhitelisted)
 	});
 
 	if (res.level === 'UNVERIFIED') return 'unverified';
