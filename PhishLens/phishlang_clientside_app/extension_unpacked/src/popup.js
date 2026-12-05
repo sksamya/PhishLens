@@ -312,7 +312,11 @@ document.addEventListener('DOMContentLoaded', async function () {
 				'CLICK_TARGET_MISMATCH': 'Visual click target differs from actual DOM recipient',
 				'IMAGE_BRAND_IMPERSONATION': 'Recognizable brand login prompt rendered as static image',
 				'IMAGE_CREDENTIAL_PROMPT_DETECTED': 'Credential prompt presented inside an image',
-				'QR_CODE_PHISHING_CONFIRMED': 'You arrived via a QR code scan, and its destination was confirmed as phishing',
+				'QR_CODE_URL_DETECTED': 'QR code decoded; checking its web destination',
+				'QR_CODE_DATA_DETECTED': 'QR code decoded; non-web content (not by itself a phishing verdict)',
+				'QR_CODE_CANDIDATE_UNVERIFIED': 'QR image found, but its contents could not be decoded',
+				'QR_CONTENT_CONTEXT_MISMATCH': 'QR destination conflicts with the page’s description',
+				'QR_CODE_PHISHING_CONFIRMED': 'QR code destination confirmed as phishing',
 				'QR_CODE_UNVERIFIED': 'Unverified QR destination (could not decode safely)',
 				'INTERSTITIAL_CAPTCHA_DETECTED': 'Page access blocked by security check/bot challenge',
 				'OUT_OF_BAND_CROSS_ORIGIN_REQUEST': 'Out-of-band request to external domain after credential interaction',
@@ -327,11 +331,34 @@ document.addEventListener('DOMContentLoaded', async function () {
 				visibleSignals.set(key, sig);
 			});
 
-			Array.from(visibleSignals.values()).slice(-5).forEach((sig) => {
+			const allVisibleSignals = Array.from(visibleSignals.values());
+			const recentSignals = allVisibleSignals.slice(-5);
+			const qrSignal = [...allVisibleSignals].reverse().find((sig) => sig.type.startsWith('QR_CODE_'));
+			if (qrSignal && !recentSignals.includes(qrSignal)) recentSignals.unshift(qrSignal);
+			recentSignals.forEach((sig) => {
 				const item = document.createElement('div');
 				item.className = 'text-[11px] text-zinc-300';
 				const severity = sig.severity ? ` [${sig.severity}]` : '';
-				const friendlyDesc = humanReadableReasons[sig.type] || sig.type;
+				let friendlyDesc = humanReadableReasons[sig.type] || sig.type;
+				if (sig.type === 'QR_CODE_DATA_DETECTED' && sig.details?.payloadKind === 'wifi-network-config') {
+					friendlyDesc = 'QR code decoded as Wi-Fi setup data (not a phishing URL)';
+				}
+				if (sig.type === 'QR_CODE_CANDIDATE_UNVERIFIED') {
+					const decodeError = sig.details?.decodeError;
+					const decodeReasons = {
+						'cors-tainted-canvas': 'browser security blocked pixel access to this cross-origin image',
+						'no-qr-found': 'the decoder ran but found no readable QR pattern in this image',
+						'qr-decoder-not-available': 'the local QR decoder did not load; reload the extension',
+						'not-loaded': 'the image was not loaded when scanned',
+						'no-ctx': 'the browser could not create a canvas for decoding',
+						'no-2d-context': 'the browser could not create a canvas for decoding',
+					};
+					let reason = decodeReasons[decodeError] || (decodeError ? `decode error: ${String(decodeError).slice(0, 90)}` : 'decoder returned no result');
+					if (decodeError === 'no-qr-found' && Number.isFinite(sig.details?.pixelWidth) && Number.isFinite(sig.details?.pixelHeight)) {
+						reason += ` (${sig.details.pixelWidth}×${sig.details.pixelHeight} source pixels)`;
+					}
+					friendlyDesc = `QR image unverified: ${reason}`;
+				}
 				item.textContent = `• ${friendlyDesc}${severity}`;
 				banner.appendChild(item);
 			});

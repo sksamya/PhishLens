@@ -630,7 +630,7 @@
 					<div>
 						<strong style="color: #fca5a5; font-size: 14px;">Submission Blocked by PhishLens</strong>
 						<p style="margin: 4px 0 0 0; color: #fecaca;">${reason}</p>
-						<p style="margin: 2px 0 0 0; font-size: 12px; color: #f87171;">Suspicious Destination: <code>${safeRedactedDestination}</code></p>
+						<p style="margin: 2px 0 0 0; font-size: 12px; color: #f87171;">Form destination: <code>${safeRedactedDestination}</code></p>
 					</div>
 				</div>
 				<div style="display: flex; gap: 8px; margin-top: 4px; justify-content: flex-end; flex-wrap: wrap;">
@@ -1337,7 +1337,7 @@
 			childList: true,
 			subtree: true,
 			attributes: true,
-			attributeFilter: ['action', 'method', 'style', 'class', 'hidden', 'type', 'href']
+			attributeFilter: ['action', 'method', 'style', 'class', 'hidden', 'type', 'href', 'src', 'srcset']
 		});
 		scanLinkDestinations();
 	}
@@ -1354,6 +1354,12 @@
 
 	// --- Shared state & utilities ---
 	const _reportedVisualHashes = new Set();
+	const _qrImageScanState = new WeakMap();
+	const QR_MAX_IMAGE_PIXELS = 1024 * 1024;
+	let _nativeQrDetector = null;
+	let _nativeQrDetectorChecked = false;
+	let _qrScanInProgress = false;
+	let _qrScanPending = false;
 	const OVERLAY_MIN_OVERLAP_FRACTION = 0.25;
 	const OVERLAY_HIGH_Z_THRESHOLD = 50;
 	const BRAND_KEYWORDS = [
@@ -1493,70 +1499,228 @@
 		} catch { return u.split('?')[0]; }
 	}
 
-	function _decodeQRFromImageData(imageData) {
-		const jsQR = window.__phishLens_jsQR;
+	async function _tryDecodeWithNativeQR(element) {
+		if (!_nativeQrDetectorChecked) {
+			_nativeQrDetectorChecked = true;
+			try {
+				if (typeof BarcodeDetector === 'function') {
+					_nativeQrDetector = new BarcodeDetector({ formats: ['qr_code'] });
+				}
+			} catch { _nativeQrDetector = null; }
+		}
+		if (!_nativeQrDetector) return null;
+		try {
+			const results = await _nativeQrDetector.detect(element);
+			const qr = results.find(result => result.format === 'qr_code' && result.rawValue);
+			return qr ? { data: qr.rawValue, decoder: 'BarcodeDetector' } : null;
+		} catch {
+			// Browser-native decoding may be unsupported for this source; use jsQR next.
+			return null;
+		}
+	}
+
+	function _decodeQRFromImageData(imageData, allowRegionSearch = false) {
+		const jsQR = globalThis.__phishLens_jsQR || window.__phishLens_jsQR;
 		if (typeof jsQR !== 'function') return { data: null, error: 'qr-decoder-not-available' };
 		try {
 			const r = jsQR(imageData.data, imageData.width, imageData.height);
-			return r && r.data ? { data: r.data } : { data: null, error: 'no-qr-found' };
+			if (r && r.data) return { data: r.data, decoder: 'jsQR' };
+
+			// JPEG compression and antialiasing can soften module edges enough that
+			// jsQR's adaptive binarizer misses a QR code that remains readable by
+			// phone cameras. Try a few local grayscale cutoffs before region crops.
+			for (const threshold of [128, 96, 160]) {
+				const binary = new Uint8ClampedArray(imageData.data.length);
+				for (let i = 0; i < imageData.data.length; i += 4) {
+					const luminance = 0.299 * imageData.data[i] + 0.587 * imageData.data[i + 1] + 0.114 * imageData.data[i + 2];
+					const value = luminance < threshold ? 0 : 255;
+					binary[i] = binary[i + 1] = binary[i + 2] = value;
+					binary[i + 3] = imageData.data[i + 3];
+				}
+				const thresholdResult = jsQR(binary, imageData.width, imageData.height);
+				if (thresholdResult && thresholdResult.data) return { data: thresholdResult.data, decoder: 'jsQR-threshold' };
+			}
+			if (!allowRegionSearch) return { data: null, error: 'no-qr-found' };
+
+			// Phone scanners often localize and crop the code before decoding.
+			// Retry overlapping local crops for a few top candidates, fully on-device.
+			const source = document.createElement('canvas');
+			source.width = imageData.width;
+			source.height = imageData.height;
+			const sourceContext = source.getContext('2d');
+			if (!sourceContext) return { data: null, error: 'no-ctx' };
+			sourceContext.putImageData(imageData, 0, 0);
+			for (const fraction of [0.85, 0.65]) {
+				const side = Math.max(1, Math.floor(Math.min(imageData.width, imageData.height) * fraction));
+				const maxX = imageData.width - side;
+				const maxY = imageData.height - side;
+				const positions = (max) => [...new Set([0, Math.floor(max / 2), max])];
+				for (const y of positions(maxY)) {
+					for (const x of positions(maxX)) {
+						const upscale = side < 320 ? 2 : 1;
+						const crop = document.createElement('canvas');
+						crop.width = side * upscale;
+						crop.height = side * upscale;
+						const cropContext = crop.getContext('2d');
+						if (!cropContext) continue;
+						cropContext.imageSmoothingEnabled = upscale === 1;
+						cropContext.drawImage(source, x, y, side, side, 0, 0, crop.width, crop.height);
+						const pixels = cropContext.getImageData(0, 0, crop.width, crop.height);
+						const croppedResult = jsQR(pixels.data, crop.width, crop.height);
+						if (croppedResult && croppedResult.data) return { data: croppedResult.data, decoder: 'jsQR-crop-retry' };
+					}
+				}
+			}
+			return { data: null, error: 'no-qr-found' };
 		} catch (e) { return { data: null, error: `jsqr-error:${e.message}` }; }
 	}
 
-	function _tryDecodeFromImg(img) {
+	function _getQRContextMismatch(element, payloadKind) {
+		if (payloadKind !== 'url') return null;
+
+		const contextParts = [document.title, element.alt, element.title, element.getAttribute('aria-label')];
+		for (const node of document.querySelectorAll('h1,h2,h3,p,figcaption,[aria-label]')) {
+			if (_isVisibleEl(node)) contextParts.push(node.innerText || node.getAttribute('aria-label') || '');
+		}
+		let parent = element.parentElement;
+		for (let depth = 0; parent && depth < 2; depth++, parent = parent.parentElement) {
+			if (_isVisibleEl(parent)) contextParts.push((parent.innerText || '').slice(0, 500));
+		}
+		const context = contextParts.filter(Boolean).join(' ').toLowerCase();
+		const claimsWifiSetup = /\b(?:wi[\s-]?fi|wireless)\b/.test(context) &&
+			/\b(?:scan|connect|network|password|setup)\b/.test(context);
+		return claimsWifiSetup ? 'url-instead-of-wifi-setup-data' : null;
+	}
+
+	function _showSuspiciousQRBanner(reason = 'This QR code may lead somewhere different from what the page describes.') {
+		let banner = document.getElementById('phishlens-qr-warning-banner');
+		if (banner) return;
+
+		banner = document.createElement('div');
+		banner.id = 'phishlens-qr-warning-banner';
+		banner.setAttribute('data-phishlens-ui', 'qr-warning-banner');
+		banner.setAttribute('role', 'alert');
+		banner.setAttribute('aria-live', 'assertive');
+		banner.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483646;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 18px;background:#78350f;border-bottom:2px solid #f59e0b;color:#fff7ed;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;box-shadow:0 3px 12px rgba(0,0,0,.3)';
+
+		const copy = document.createElement('div');
+		const title = document.createElement('strong');
+		title.textContent = 'PhishLens: Suspicious QR code';
+		const message = document.createElement('div');
+		message.textContent = `${reason} Scan with caution and verify the destination before opening it.`;
+		copy.append(title, message);
+
+		const dismiss = document.createElement('button');
+		dismiss.type = 'button';
+		dismiss.textContent = 'Dismiss';
+		dismiss.setAttribute('aria-label', 'Dismiss suspicious QR code warning');
+		dismiss.style.cssText = 'flex-shrink:0;padding:6px 12px;border:1px solid #fed7aa;border-radius:5px;background:transparent;color:#fff7ed;font:inherit;cursor:pointer';
+		dismiss.addEventListener('click', () => banner.remove());
+		banner.append(copy, dismiss);
+		(document.body || document.documentElement).prepend(banner);
+	}
+
+	function _tryDecodeFromImg(img, allowRegionSearch) {
 		if (!img.complete || !img.naturalWidth) return { data: null, error: 'not-loaded' };
 		try {
+			const scale = Math.min(1, Math.sqrt(QR_MAX_IMAGE_PIXELS / (img.naturalWidth * img.naturalHeight)));
 			const c = document.createElement('canvas');
-			c.width = img.naturalWidth; c.height = img.naturalHeight;
+			c.width = Math.max(1, Math.round(img.naturalWidth * scale));
+			c.height = Math.max(1, Math.round(img.naturalHeight * scale));
 			const ctx = c.getContext('2d');
 			if (!ctx) return { data: null, error: 'no-ctx' };
 			ctx.drawImage(img, 0, 0, c.width, c.height);
-			return _decodeQRFromImageData(ctx.getImageData(0, 0, c.width, c.height));
+			return _decodeQRFromImageData(ctx.getImageData(0, 0, c.width, c.height), allowRegionSearch);
 		} catch (e) {
 			return { data: null, error: e instanceof DOMException && e.name === 'SecurityError' ? 'cors-tainted-canvas' : `err:${e.message}` };
 		}
 	}
 
-	function _tryDecodeFromCanvas(canvas) {
+	function _tryDecodeFromCanvas(canvas, allowRegionSearch) {
 		try {
-			const ctx = canvas.getContext('2d');
+			const scale = Math.min(1, Math.sqrt(QR_MAX_IMAGE_PIXELS / (canvas.width * canvas.height)));
+			const source = document.createElement('canvas');
+			source.width = Math.max(1, Math.round(canvas.width * scale));
+			source.height = Math.max(1, Math.round(canvas.height * scale));
+			const ctx = source.getContext('2d');
 			if (!ctx) return { data: null, error: 'no-ctx' };
-			return _decodeQRFromImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
+			ctx.drawImage(canvas, 0, 0, source.width, source.height);
+			return _decodeQRFromImageData(ctx.getImageData(0, 0, source.width, source.height), allowRegionSearch);
 		} catch (e) {
 			return { data: null, error: e instanceof DOMException && e.name === 'SecurityError' ? 'cors-tainted-canvas' : `err:${e.message}` };
 		}
 	}
 
 	function _detectQRCodePhishing() {
+		if (_qrScanInProgress) {
+			_qrScanPending = true;
+			return;
+		}
+		_qrScanInProgress = true;
+		const scan = async () => {
+		try {
 		const candidates = [];
 		for (const img of document.querySelectorAll('img')) {
 			const meta = `${img.alt||''} ${img.title||''} ${img.className||''} ${img.id||''}`.toLowerCase();
 			const isQRKw = /(qr|q\.r\.|quick.?response|scan.?code|scan.?me|scan.?to)/i.test(meta);
 			const sq = img.naturalWidth > 0 && img.naturalHeight > 0 && Math.abs(img.naturalWidth/img.naturalHeight - 1) < 0.1;
 			const big = img.naturalWidth >= 80 || (img.width >= 80 && img.height >= 80);
-			if (isQRKw && big) candidates.push({ element: img, reason: 'qr-keyword', sq });
-			else if (sq && big && img.naturalWidth <= 400) candidates.push({ element: img, reason: 'square-heuristic', sq });
+			if (isQRKw && big) candidates.push({ element: img, reason: 'qr-keyword', sq, isQRKw });
+			else if (sq && big) candidates.push({ element: img, reason: 'square-heuristic', sq, isQRKw });
 		}
 		for (const cv of document.querySelectorAll('canvas')) {
 			const meta = `${cv.id||''} ${cv.className||''}`.toLowerCase();
 			const isQRKw = /(qr|q\.r\.|quick.?response|scan.?code)/i.test(meta);
 			const sq = cv.width > 0 && cv.height > 0 && Math.abs(cv.width/cv.height - 1) < 0.1;
-			if ((isQRKw || sq) && cv.width >= 80) candidates.push({ element: cv, reason: isQRKw ? 'qr-keyword-canvas' : 'square-canvas', sq });
+			if ((isQRKw || sq) && cv.width >= 80) candidates.push({ element: cv, reason: isQRKw ? 'qr-keyword-canvas' : 'square-canvas', sq, isQRKw });
 		}
-		for (const { element, reason } of candidates) {
-			const res = element.tagName === 'IMG' ? _tryDecodeFromImg(element) : _tryDecodeFromCanvas(element);
+		candidates.sort((a, b) => Number(b.isQRKw) - Number(a.isQRKw));
+		for (const [candidateIndex, { element, reason, isQRKw }] of candidates.slice(0, 24).entries()) {
+			const imageKey = element instanceof HTMLImageElement
+				? `${element.currentSrc || element.src}|${element.naturalWidth}x${element.naturalHeight}`
+				: null;
+			if (imageKey && _qrImageScanState.get(element) === imageKey) continue;
+			if (element instanceof HTMLImageElement && (!element.complete || !element.naturalWidth)) {
+				if (!element.dataset.phishlensQrLoadHook) {
+					element.dataset.phishlensQrLoadHook = '1';
+					element.addEventListener('load', () => {
+						delete element.dataset.phishlensQrLoadHook;
+						_p4_runVisualThreatDetection && _p4_runVisualThreatDetection();
+					}, { once: true });
+					element.addEventListener('error', () => delete element.dataset.phishlensQrLoadHook, { once: true });
+				}
+				continue;
+			}
+			const allowRegionSearch = candidateIndex < 3;
+			const nativeResult = await _tryDecodeWithNativeQR(element);
+			const res = nativeResult || (element.tagName === 'IMG'
+				? _tryDecodeFromImg(element, allowRegionSearch)
+				: _tryDecodeFromCanvas(element, allowRegionSearch));
+			if (imageKey && res.error !== 'not-loaded') _qrImageScanState.set(element, imageKey);
 			if (res.data) {
 				let isUrl = false, sanitized = null;
 				try { new URL(res.data); isUrl = true; sanitized = _redactUrl(res.data); } catch {}
+				const payloadKind = isUrl ? 'url' : (/^WIFI:/i.test(res.data) ? 'wifi-network-config' : 'non-url-data');
+				const contextMismatch = _getQRContextMismatch(element, payloadKind);
 				_emitVisualSignal({
 					type: isUrl ? 'QR_CODE_URL_DETECTED' : 'QR_CODE_DATA_DETECTED',
-					severity: isUrl ? 'high' : 'medium',
+					severity: 'low',
 					details: {
-						reason, sanitizedUrl: sanitized,
+						reason, sanitizedUrl: sanitized, payloadKind, decoder: res.decoder || 'jsQR',
 						rawDataLength: res.data.length,
 						tag: element.tagName.toLowerCase(),
 						alt: element instanceof HTMLImageElement ? (element.alt || null) : null
 					}
 				});
+				if (contextMismatch) {
+					_emitVisualSignal({
+						type: 'QR_CONTENT_CONTEXT_MISMATCH',
+						severity: 'high',
+						confidence: 0.95,
+						details: { mismatchType: contextMismatch, payloadKind, contextCategory: 'wifi-setup' }
+					});
+					_showSuspiciousQRBanner('The QR contains a web link, but this page presents it as Wi-Fi setup information.');
+				}
 				if (isUrl && sanitized) {
 					try {
 						chrome.runtime.sendMessage({ action: 'evaluateQRUrl',
@@ -1564,7 +1728,7 @@
 						}, () => { if (chrome.runtime.lastError) {} });
 					} catch {}
 				}
-			} else {
+			} else if (res.error !== 'no-qr-found' || isQRKw) {
 				_emitVisualSignal({
 					type: 'QR_CODE_CANDIDATE_UNVERIFIED',
 					severity: 'low',
@@ -1572,11 +1736,24 @@
 						reason, decodeError: res.error,
 						isCORSBlocked: res.error === 'cors-tainted-canvas',
 						tag: element.tagName.toLowerCase(),
+						pixelWidth: element instanceof HTMLImageElement ? element.naturalWidth : element.width,
+						pixelHeight: element instanceof HTMLImageElement ? element.naturalHeight : element.height,
 						note: 'QR decode failed or decoder unavailable. Status: UNVERIFIED — not assumed safe or malicious.'
 					}
 				});
 			}
 		}
+		} catch (e) {
+			console.debug('[PhishLens] QR scan failed:', e && e.message ? e.message : e);
+		} finally {
+			_qrScanInProgress = false;
+			if (_qrScanPending) {
+				_qrScanPending = false;
+				setTimeout(_detectQRCodePhishing, 0);
+			}
+		}
+		};
+		return scan();
 	}
 
 	// --- Detector C: Image-based Impersonation ---
@@ -1623,9 +1800,13 @@
 		const now = Date.now();
 		if (now - _p4_lastRescan < 2000) return;
 		_p4_lastRescan = now;
-		if (typeof requestIdleCallback === 'function') {
-			requestIdleCallback(() => { _detectClickjackingOverlays(); _detectImageImpersonation(); }, { timeout: 3000 });
-		}
+		const rescan = () => {
+			_detectClickjackingOverlays();
+			_detectQRCodePhishing();
+			_detectImageImpersonation();
+		};
+		if (typeof requestIdleCallback === 'function') requestIdleCallback(rescan, { timeout: 3000 });
+		else setTimeout(rescan, 300);
 	};
 
 	_p4_runVisualThreatDetection = () => {
@@ -1958,6 +2139,9 @@
 		if (msg.action === 'lockAllFormsDueToPhishing') {
 			lockEntirePageFormsDueToPhishing();
 			sendResponse({ status: 'locked' });
+		} else if (msg.action === 'showSuspiciousQRBanner') {
+			_showSuspiciousQRBanner(msg.reason);
+			sendResponse({ status: 'shown' });
 		}
 	});
 

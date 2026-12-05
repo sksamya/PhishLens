@@ -74,6 +74,18 @@ function isWhitelistedHostname(hostname) {
 	return false;
 }
 
+// Shared hosting gives each user a subdomain; trusting the platform root would
+// also trust unrelated user-published pages such as phishing simulations.
+const QR_SHARED_HOSTING_SUFFIXES = [
+	'github.io', 'pages.dev', 'vercel.app', 'netlify.app', 'web.app',
+	'firebaseapp.com', 'onrender.com', 'azurewebsites.net', 'blogspot.com'
+];
+
+function isSharedHostingHostname(hostname) {
+	const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+	return QR_SHARED_HOSTING_SUFFIXES.some(root => host === root || host.endsWith(`.${root}`));
+}
+
 class PhishResult {
 	/**
 	 * @param {boolean} isUserWhitelisted
@@ -809,7 +821,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 				// If already flagged, propagate to page domain
 				if (urlCheckResults[qrDomain] === 'phishing') {
-					if (pageDomain) urlCheckResults[pageDomain] = 'suspicious';
+					const qrTabId = sender.tab ? sender.tab.id : null;
+					if (pageDomain) urlCheckResults[pageDomain] = 'phishing';
+					if (qrTabId) {
+						recordBehavioralSignalForTab(qrTabId, {
+							type: 'QR_CODE_PHISHING_CONFIRMED',
+							severity: 'critical',
+							confidence: 1.0,
+							details: { qrDomain, sanitizedQrUrl: sanitizedUrl, qrVerdict: 'phishing' }
+						});
+						setTabStatusOverride(qrTabId, 'phishing');
+						chrome.tabs.sendMessage(qrTabId, { action: 'lockAllFormsDueToPhishing' }).catch(() => {});
+					}
 					sendResponse({ status: 'already-flagged', qrDomain });
 					break;
 				}
@@ -831,7 +854,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 					let verdict = 'safe';
 					try {
 						const qrUrlObj = new URL(sanitizedUrl);
-						if (isWhitelistedHostname(qrUrlObj.hostname)) {
+						if (isWhitelistedHostname(qrUrlObj.hostname) && !isSharedHostingHostname(qrUrlObj.hostname)) {
 							verdict = 'safe';
 						} else {
 							try {
@@ -841,7 +864,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 								verdict = ['safe', 'suspicious', 'phishing', 'unverified'].includes(result.result)
 									? result.result : 'unverified';
 							} catch {
-								verdict = runHeuristicCheck(qrUrlObj).verdict;
+							verdict = runHeuristicCheck(qrUrlObj, { fromQR: true }).verdict;
 							}
 						}
 					} catch (e) {
@@ -873,6 +896,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 							if (newStatus) {
 								setTabStatusOverride(qrTabId, newStatus);
 							}
+							if (verdict === 'suspicious') {
+								chrome.tabs.sendMessage(qrTabId, {
+									action: 'showSuspiciousQRBanner',
+									reason: 'The QR destination was rated suspicious.'
+								}).catch(() => {});
+							} else if (verdict === 'phishing') {
+								chrome.tabs.sendMessage(qrTabId, { action: 'lockAllFormsDueToPhishing' }).catch(() => {});
+							}
 						}
 						console.warn('[PhishLens] QR code points to risky destination:', qrDomain, verdict);
 					}
@@ -899,7 +930,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
  * @param {URL} url
  * @returns {{ verdict: 'safe'|'suspicious'|'phishing', score: number, reasons: string[] }}
  */
-function runHeuristicCheck(url) {
+function runHeuristicCheck(url, options = {}) {
 	const domain = url.hostname.toLowerCase();
 	const fullUrl = url.href.toLowerCase();
 	const search = url.search.toLowerCase();
@@ -908,8 +939,12 @@ function runHeuristicCheck(url) {
 	let score = 0;
 
 	// Check if in known global whitelist
-	if (isWhitelistedHostname(domain)) {
+	if (isWhitelistedHostname(domain) && !(options.fromQR && isSharedHostingHostname(domain))) {
 		return { verdict: 'safe', score: 0, reasons: ['Whitelisted domain'] };
+	}
+	if (options.fromQR && isSharedHostingHostname(domain)) {
+		score += 20;
+		reasons.push('QR destination is on a shared-hosting subdomain; platform trust does not establish page safety');
 	}
 
 	// 1. Brand name impersonation in subdomain or path/query on non-brand domain
